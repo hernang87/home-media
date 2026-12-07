@@ -6,12 +6,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"homemedia/internal/logbuf"
 	"homemedia/internal/model"
@@ -36,6 +39,9 @@ var (
 type handlers struct {
 	d    Deps
 	subs *subs.Cache
+
+	segMu   sync.Mutex
+	lastSeg time.Time // when the last segment request came in
 }
 
 // newMux registers the built-in routes, then the Extra routes.
@@ -300,7 +306,9 @@ func (h *handlers) serveSegment(w http.ResponseWriter, r *http.Request, inRange 
 		notFound(w)
 		return
 	}
+	began := time.Now()
 	path, err := produce(r.Context(), item, audio, n)
+	waited := time.Since(began)
 	if r.Context().Err() != nil {
 		return // client went away; nothing to write
 	}
@@ -319,7 +327,33 @@ func (h *handlers) serveSegment(w http.ResponseWriter, r *http.Request, inRange 
 		return
 	}
 	defer f.Close()
+	sent := time.Now()
 	serveFile(w, r, f, fi, "video/mp2t", "public, max-age=3600")
+	logSegment(item.Rel, n, fi.Size(), waited, time.Since(sent), h.gapSince(began))
+}
+
+// gapSince returns the time since the previous segment request, and records now.
+func (h *handlers) gapSince(now time.Time) time.Duration {
+	h.segMu.Lock()
+	defer h.segMu.Unlock()
+	var gap time.Duration
+	if !h.lastSeg.IsZero() {
+		gap = now.Sub(h.lastSeg)
+	}
+	h.lastSeg = now
+	return gap
+}
+
+// logSegment logs one served segment: how long the player waited for it to be
+// produced, how long it took to send, and the effective link speed.
+func logSegment(rel string, n int, size int64, waited, sending, gap time.Duration) {
+	mbps := 0.0
+	if sending > 0 {
+		mbps = float64(size) * 8 / sending.Seconds() / 1e6
+	}
+	slog.Info("segment served", "item", rel, "seg", n, "kb", size/1024,
+		"waitMs", waited.Milliseconds(), "sendMs", sending.Milliseconds(),
+		"mbps", math.Round(mbps*10)/10, "gapMs", gap.Milliseconds())
 }
 
 func (h *handlers) subtitle(w http.ResponseWriter, r *http.Request) {

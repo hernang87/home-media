@@ -177,6 +177,24 @@ func (m *Manager) session(item model.Item, audio int, starts []float64) (*sessio
 	return s, nil
 }
 
+// Bounds of the re-encoded video bitrate, in kbit/s.
+const (
+	minVideoKbps = 3000
+	maxVideoKbps = 8000
+)
+
+// targetKbps is the video bitrate a re-encode aims for: twice the source's
+// average (file size over duration), within minVideoKbps and maxVideoKbps.
+// A higher rate than that adds no quality the source does not have; it only
+// makes segments bigger to carry over Wi-Fi.
+func targetKbps(item model.Item) int {
+	if item.Info == nil || item.Info.Duration <= 0 || item.Size <= 0 {
+		return maxVideoKbps
+	}
+	source := float64(item.Size) * 8 / item.Info.Duration / 1000
+	return min(max(int(2*source), minVideoKbps), maxVideoKbps)
+}
+
 func ffmpegArgs(item model.Item, audio, seg int, hw bool, dir string) []string {
 	start := seg * SegSeconds
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
@@ -185,10 +203,13 @@ func ffmpegArgs(item model.Item, audio, seg int, hw bool, dir string) []string {
 	}
 	args = append(args, "-ss", strconv.Itoa(start), "-i", item.Path, "-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", audio), "-sn", "-dn")
 	args = append(args, "-vf", "scale=w=-2:h='min(1080,ih)':flags=bicubic,format=yuv420p")
+	target := targetKbps(item)
+	maxrate := target * 5 / 4
+	rate := func(kbps int) string { return strconv.Itoa(kbps) + "k" }
 	if hw {
-		args = append(args, "-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "10M", "-bufsize", "16M")
+		args = append(args, "-c:v", "h264_videotoolbox", "-b:v", rate(target), "-maxrate", rate(maxrate), "-bufsize", rate(2*maxrate))
 	} else {
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "10M", "-bufsize", "20M")
+		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", rate(maxrate), "-bufsize", rate(2*maxrate))
 	}
 	args = append(args, "-profile:v", "high", "-level", "4.1", "-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", SegSeconds))
 	args = append(args, "-c:a", "aac", "-ac", "2", "-b:a", "192k", "-af", "aresample=async=1:first_pts=0")
@@ -293,6 +314,7 @@ func (m *Manager) startLocked(s *session, seg int) {
 	}
 	p := &proc{cmd: cmd}
 	s.proc, s.startSeg = p, seg
+	slog.Info("ffmpeg started", "title", s.item.Rel, "seg", seg, "hw", hw, "copy", s.starts != nil)
 	began := time.Now()
 	go func() {
 		err := cmd.Wait()

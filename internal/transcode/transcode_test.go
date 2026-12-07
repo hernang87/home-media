@@ -13,6 +13,29 @@ import (
 	"homemedia/internal/model"
 )
 
+func TestTargetKbps(t *testing.T) {
+	const hour = 3600.0
+	mb := func(n int64) int64 { return n * 1000 * 1000 }
+	tests := []struct {
+		name string
+		item model.Item
+		want int
+	}{
+		{"no info", model.Item{Size: mb(1000)}, maxVideoKbps},
+		{"zero duration", model.Item{Size: mb(1000), Info: &model.MediaInfo{}}, maxVideoKbps},
+		{"low bitrate source floors", model.Item{Size: mb(225), Info: &model.MediaInfo{Duration: hour}}, minVideoKbps}, // 0.5 Mbps
+		{"1.75 Mbps source doubles", model.Item{Size: mb(787), Info: &model.MediaInfo{Duration: hour}}, 3497},          // 1.749 Mbps
+		{"high bitrate source caps", model.Item{Size: mb(9000), Info: &model.MediaInfo{Duration: hour}}, maxVideoKbps}, // 20 Mbps
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := targetKbps(tt.item); got != tt.want {
+				t.Errorf("targetKbps = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPlaylist(t *testing.T) {
 	got := Playlist(14)
 	want := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
