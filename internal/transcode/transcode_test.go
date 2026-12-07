@@ -78,19 +78,35 @@ func TestStaleSegments(t *testing.T) {
 	}
 }
 
-func TestMaxSegment(t *testing.T) {
+func TestRunEnd(t *testing.T) {
+	segs := func(ns ...int) []string {
+		var names []string
+		for _, n := range ns {
+			names = append(names, SegmentName(n))
+		}
+		return names
+	}
 	tests := []struct {
+		name  string
 		names []string
+		start int
 		want  int
 	}{
-		{nil, -1},
-		{[]string{"ff0.m3u8", "seg00000.ts.tmp"}, -1},
-		{[]string{"seg00002.ts", "seg00010.ts", "seg00004.ts"}, 10},
+		{"empty", nil, 0, -1},
+		{"only temp files", []string{"ff0.m3u8", "seg00000.ts.tmp"}, 0, -1},
+		{"unbroken run", segs(0, 1, 2), 0, 2},
+		{"start not finished yet", segs(4, 5), 3, 2},
+		// A rewind from 604 to 505: the new ffmpeg has done 505-507, and
+		// 580-610 are left over from before. Only 507 counts.
+		{"leftovers past a gap are ignored", append(segs(505, 506, 507), segs(580, 590, 600, 610)...), 505, 507},
+		{"run reaching the leftovers joins them", segs(10, 11, 12, 13), 10, 13},
 	}
 	for _, tt := range tests {
-		if got := maxSegment(tt.names); got != tt.want {
-			t.Errorf("maxSegment(%v) = %d, want %d", tt.names, got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if got := runEnd(tt.names, tt.start); got != tt.want {
+				t.Errorf("runEnd(%v, %d) = %d, want %d", tt.names, tt.start, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -137,5 +153,72 @@ func TestSegmentHonoursContext(t *testing.T) {
 	cancel()
 	if _, err := m.Segment(ctx, item, 0, 3); err == nil {
 		t.Error("cancelled context must return an error")
+	}
+}
+
+func TestThrottleFor(t *testing.T) {
+	encode := &session{}
+	// A copy stream with a keyframe every 6 s, so its numbers match encode's.
+	copyS := &session{starts: make([]float64, 500)}
+	for i := range copyS.starts {
+		copyS.starts[i] = float64(6 * i)
+	}
+	tests := []struct {
+		name          string
+		s             *session
+		produced, req int
+		paused        bool
+		want          throttle
+	}{
+		{"encode within the buffer runs", encode, 130, 100, false, keepRunning},
+		{"encode past the buffer pauses", encode, 131, 100, false, pauseIt},
+		{"copy past the buffer stops", copyS, 131, 100, false, stopIt},
+		{"paused with plenty buffered stays paused", encode, 131, 105, true, keepRunning},
+		{"paused resumes once the player is close", encode, 131, 111, true, resumeIt},
+		{"paused resumes when asked past its end", encode, 131, 140, true, resumeIt},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.s.throttleFor(tt.produced, tt.req, tt.paused); got != tt.want {
+				t.Errorf("throttleFor(%d, %d, %v) = %d, want %d", tt.produced, tt.req, tt.paused, got, tt.want)
+			}
+		})
+	}
+}
+
+// A paused re-encode must carry on, in the same run, when a later segment is asked for.
+func TestPausedRunResumesOnRequest(t *testing.T) {
+	item := fixture(t)
+	m, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.StopAll()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	if _, err := m.Segment(ctx, item, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := m.session(item, 0, nil)
+	s.mu.Lock()
+	run := s.proc
+	s.pauseLocked()
+	paused := run != nil && run.paused
+	s.mu.Unlock()
+	if !paused {
+		t.Skip("ffmpeg already finished the fixture; nothing to pause")
+	}
+
+	if _, err := m.Segment(ctx, item, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proc != nil && s.proc != run {
+		t.Error("asking past a paused run started a new ffmpeg instead of resuming it")
+	}
+	if run.paused {
+		t.Error("run still marked paused")
 	}
 }

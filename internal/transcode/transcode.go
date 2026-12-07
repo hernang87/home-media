@@ -35,8 +35,12 @@ const (
 	// copyAhead is ahead for a copy stream, in seconds. Its ffmpeg is throttled
 	// and restarts in no time, so waiting only pays for the very next segments.
 	copyAhead = 4
-	// maxBuffer stops ffmpeg when it is this many segments past the last request.
+	// maxBuffer pauses (re-encode) or stops (copy) ffmpeg when it is this many
+	// segment lengths past the last request.
 	maxBuffer = 30
+	// resumeBuffer resumes a paused ffmpeg once the player is within this many
+	// segment lengths of where it stopped.
+	resumeBuffer = 20
 	// keepBehind is how many segments behind the playhead are kept, so a short rewind needs no ffmpeg restart.
 	keepBehind = 20
 	idleTime   = 10 * time.Minute
@@ -99,6 +103,7 @@ func Playlist(duration float64) string {
 type proc struct {
 	cmd    *exec.Cmd
 	killed atomic.Bool
+	paused bool // stopped with SIGSTOP; guarded by session.mu
 }
 
 type session struct {
@@ -232,15 +237,22 @@ func (s *session) segNames() []string {
 	return names
 }
 
-// maxSegment returns the highest finished segment number in names, or -1.
-func maxSegment(names []string) int {
-	highest := -1
+// runEnd returns the last segment of the unbroken run of finished segments
+// in names that begins at start, or start-1 when start is not finished.
+// Segments past a gap are left over from an earlier ffmpeg (before a seek)
+// and say nothing about how far the current one has got.
+func runEnd(names []string, start int) int {
+	have := map[int]bool{}
 	for _, name := range names {
-		if n, ok := ParseSegmentName(name); ok && n > highest {
-			highest = n
+		if n, ok := ParseSegmentName(name); ok {
+			have[n] = true
 		}
 	}
-	return highest
+	n := start
+	for have[n] {
+		n++
+	}
+	return n - 1
 }
 
 // staleSegments returns the segment names in names more than keep segments
@@ -274,15 +286,66 @@ func (s *session) keepFrom(lastReq int) int {
 	return n
 }
 
+// throttle is what the janitor does to a running ffmpeg.
+type throttle int
+
+const (
+	keepRunning throttle = iota
+	pauseIt              // SIGSTOP: the run continues later with no new start
+	stopIt               // kill: the next request starts a new run
+	resumeIt             // SIGCONT a paused run
+)
+
+// throttleFor decides how to throttle a running ffmpeg that has finished
+// segment produced, when the player last asked for lastReq. A re-encode is
+// paused rather than stopped: each new run is a fresh encode whose first
+// segment only lines up with the old run's last one to within a frame or so,
+// and a player that appends segments back to back can let those small gaps
+// add up to audible drift. A copy run keeps the source timestamps, so
+// restarting it is exact, and its -readrate pacing would burst after a pause.
+func (s *session) throttleFor(produced, lastReq int, paused bool) throttle {
+	switch {
+	case paused:
+		if s.startOf(produced)-s.startOf(lastReq) <= resumeBuffer*SegSeconds {
+			return resumeIt
+		}
+	case s.tooFarAhead(produced, lastReq):
+		if s.starts != nil {
+			return stopIt
+		}
+		return pauseIt
+	}
+	return keepRunning
+}
+
+// pauseLocked stops the running ffmpeg's process group without ending it. s.mu must be held.
+func (s *session) pauseLocked() {
+	if p := s.proc; p != nil && !p.paused && p.cmd.Process != nil {
+		if syscall.Kill(-p.cmd.Process.Pid, syscall.SIGSTOP) == nil {
+			p.paused = true
+		}
+	}
+}
+
+// resumeLocked continues a paused ffmpeg. s.mu must be held.
+func (s *session) resumeLocked() {
+	if p := s.proc; p != nil && p.paused && p.cmd.Process != nil {
+		if syscall.Kill(-p.cmd.Process.Pid, syscall.SIGCONT) == nil {
+			p.paused = false
+		}
+	}
+}
+
 // tooFarAhead reports whether ffmpeg, having finished segment produced, is
 // more than maxBuffer segment lengths past the player's last request.
 func (s *session) tooFarAhead(produced, lastReq int) bool {
 	return produced > lastReq && s.startOf(produced)-s.startOf(lastReq) > maxBuffer*SegSeconds
 }
 
-// producedMax returns the highest finished segment number in the session dir, or -1.
-func (s *session) producedMax() int {
-	return maxSegment(s.segNames())
+// producedLocked returns the last segment the running ffmpeg has finished,
+// or s.startSeg-1 before its first. s.mu must be held.
+func (s *session) producedLocked() int {
+	return runEnd(s.segNames(), s.startSeg)
 }
 
 // killLocked stops the running ffmpeg and its children. s.mu must be held.
@@ -342,10 +405,7 @@ func (s *session) worthWaitingLocked(n int) bool {
 	if s.proc == nil {
 		return false
 	}
-	next := s.producedMax() + 1
-	if s.startSeg > next {
-		next = s.startSeg
-	}
+	next := s.producedLocked() + 1
 	window := float64(ahead * SegSeconds)
 	if s.starts != nil {
 		window = copyAhead
@@ -382,6 +442,8 @@ func (m *Manager) segment(ctx context.Context, s *session, n int) (string, error
 	if !s.worthWaitingLocked(n) {
 		m.startLocked(s, n)
 		starts++
+	} else {
+		s.resumeLocked()
 	}
 	s.mu.Unlock()
 
@@ -463,8 +525,15 @@ func (m *Manager) janitor() {
 				delete(m.sessions, key)
 			default:
 				names := s.segNames()
-				if s.proc != nil && s.tooFarAhead(maxSegment(names), s.lastReq) {
-					s.killLocked()
+				if p := s.proc; p != nil {
+					switch s.throttleFor(runEnd(names, s.startSeg), s.lastReq, p.paused) {
+					case pauseIt:
+						s.pauseLocked()
+					case stopIt:
+						s.killLocked()
+					case resumeIt:
+						s.resumeLocked()
+					}
 				}
 				// Old segments are only needed again after a long rewind; Segment restarts ffmpeg for those.
 				for _, name := range staleSegments(names, s.lastReq, s.lastReq-s.keepFrom(s.lastReq)) {
